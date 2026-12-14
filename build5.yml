@@ -1,0 +1,867 @@
+name: build5
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.14
+      - name: Create project files
+        run: |
+          cat > settings.gradle <<'CAMLOCK_EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'camlock'
+          CAMLOCK_EOF
+          cat > gradle.properties <<'CAMLOCK_EOF'
+          org.gradle.jvmargs=-Xmx2G
+          minecraft_version=1.21.8
+          yarn_mappings=1.21.8+build.1
+          loader_version=0.16.14
+          fabric_version=0.129.0+1.21.8
+          mod_version=1.4.0
+          maven_group=com.example
+          archives_base_name=camlock
+          CAMLOCK_EOF
+          cat > build.gradle <<'CAMLOCK_EOF'
+          plugins {
+              id 'fabric-loom' version '1.11-SNAPSHOT'
+              id 'maven-publish'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base { archivesName = project.archives_base_name }
+
+          repositories { }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") { expand "version": inputs.properties.version }
+          }
+
+          tasks.withType(JavaCompile).configureEach { options.release = 21 }
+
+          java {
+              withSourcesJar()
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          CAMLOCK_EOF
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json <<'CAMLOCK_EOF'
+          {
+            "schemaVersion": 1,
+            "id": "camlock",
+            "version": "${version}",
+            "name": "Фиксация камеры",
+            "description": "Этот мод позволяет зафиксировать камеру и передвигать курсор по экрану и взаимодействовать с окружением",
+            "icon": "assets/camlock/icon.png",
+            "environment": "client",
+            "entrypoints": { "client": ["com.example.camlock.CamLockClient"] },
+            "mixins": ["camlock.mixins.json"],
+            "depends": {
+              "fabricloader": ">=0.16.14",
+              "minecraft": "~1.21.8",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          CAMLOCK_EOF
+          mkdir -p src/main/resources
+          cat > src/main/resources/camlock.mixins.json <<'CAMLOCK_EOF'
+          {
+            "required": true,
+            "package": "com.example.camlock.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": ["EntityMixin", "InGameHudMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          CAMLOCK_EOF
+          mkdir -p src/main/resources/assets/camlock/lang
+          cat > src/main/resources/assets/camlock/lang/en_us.json <<'CAMLOCK_EOF'
+          {
+            "modmenu.nameTranslation.camlock": "§eФиксация камеры",
+            "modmenu.descriptionTranslation.camlock": "§7Этот мод позволяет зафиксировать камеру и передвигать курсор по экрану и взаимодействовать с окружением"
+          }
+          CAMLOCK_EOF
+          mkdir -p src/main/resources/assets/camlock/lang
+          cat > src/main/resources/assets/camlock/lang/ru_ru.json <<'CAMLOCK_EOF'
+          {
+            "modmenu.nameTranslation.camlock": "§eФиксация камеры",
+            "modmenu.descriptionTranslation.camlock": "§7Этот мод позволяет зафиксировать камеру и передвигать курсор по экрану и взаимодействовать с окружением"
+          }
+          CAMLOCK_EOF
+          mkdir -p src/main/java/com/example/camlock/mixin
+          cat > src/main/java/com/example/camlock/mixin/EntityMixin.java <<'CAMLOCK_EOF'
+          package com.example.camlock.mixin;
+
+          import com.example.camlock.CamLockClient;
+          import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.entity.Entity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(Entity.class)
+          public class EntityMixin {
+              // Блокирует поворот камеры мышкой, пока камера зафиксирована
+              @Inject(method = "changeLookDirection", at = @At("HEAD"), cancellable = true)
+              private void camlock$blockLook(double dx, double dy, CallbackInfo ci) {
+                  if (CamLockClient.locked && (Object) this instanceof ClientPlayerEntity) {
+                      ci.cancel();
+                  }
+              }
+          }
+          CAMLOCK_EOF
+          mkdir -p src/main/java/com/example/camlock/mixin
+          cat > src/main/java/com/example/camlock/mixin/InGameHudMixin.java <<'CAMLOCK_EOF'
+          package com.example.camlock.mixin;
+
+          import com.example.camlock.CamLockClient;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.hud.InGameHud;
+          import net.minecraft.client.render.RenderTickCounter;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(InGameHud.class)
+          public class InGameHudMixin {
+              // Прячет крестик-прицел, пока включён режим курсора
+              @Inject(method = "renderCrosshair", at = @At("HEAD"), cancellable = true, require = 0)
+              private void camlock$hideCrosshair(DrawContext context, RenderTickCounter tickCounter, CallbackInfo ci) {
+                  if (CamLockClient.locked) {
+                      ci.cancel();
+                  }
+              }
+          }
+          CAMLOCK_EOF
+          mkdir -p src/main/java/com/example/camlock
+          cat > src/main/java/com/example/camlock/CamLockScreen.java <<'CAMLOCK_EOF'
+          package com.example.camlock;
+
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Formatting;
+          import net.minecraft.util.ActionResult;
+          import net.minecraft.util.Hand;
+          import net.minecraft.util.hit.BlockHitResult;
+          import net.minecraft.util.hit.EntityHitResult;
+          import net.minecraft.util.hit.HitResult;
+
+          /** Пустой экран без паузы: даёт курсор как в меню, мир остаётся виден. Клики передаются в игру. */
+          public class CamLockScreen extends Screen {
+              private boolean holdingLeft = false;
+
+              public CamLockScreen() {
+                  super(Text.literal("CamLock"));
+              }
+
+              @Override
+              public boolean shouldPause() {
+                  return false;
+              }
+
+              @Override
+              public void renderBackground(DrawContext context, int mouseX, int mouseY, float delta) {
+                  // без затемнения и размытия
+              }
+
+              @Override
+              public void render(DrawContext context, int mouseX, int mouseY, float delta) {
+                  super.render(context, mouseX, mouseY, delta);
+                  context.drawCenteredTextWithShadow(this.textRenderer,
+                          Text.literal("Фиксация камеры").formatted(Formatting.YELLOW)
+                                  .append(Text.literal(" — ESC чтобы отпустить").formatted(Formatting.GRAY)),
+                          this.width / 2, 8, 0xFFFFFFFF);
+              }
+
+              @Override
+              public boolean mouseClicked(double mouseX, double mouseY, int button) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  ClientPlayerEntity player = mc.player;
+                  if (player == null || mc.interactionManager == null) {
+                      return super.mouseClicked(mouseX, mouseY, button);
+                  }
+                  // нажатие на панель предметов выбирает слот
+                  if (button == 0 && mouseY >= this.height - 23) {
+                      int left = this.width / 2 - 91;
+                      if (mouseX >= left && mouseX <= left + 182) {
+                          int slot = (int) ((mouseX - left - 1) / 20.0);
+                          player.getInventory().setSelectedSlot(Math.max(0, Math.min(8, slot)));
+                          return true;
+                      }
+                  }
+
+                  HitResult hit = CursorPicker.pick(mc, mouseX, mouseY);
+
+                  if (button == 0) { // ЛКМ — удар / ломание
+                      if (hit instanceof EntityHitResult e) {
+                          mc.interactionManager.attackEntity(player, e.getEntity());
+                          player.swingHand(Hand.MAIN_HAND);
+                      } else if (hit instanceof BlockHitResult b) {
+                          mc.interactionManager.attackBlock(b.getBlockPos(), b.getSide());
+                          player.swingHand(Hand.MAIN_HAND);
+                          holdingLeft = true;
+                      } else {
+                          player.swingHand(Hand.MAIN_HAND);
+                      }
+                      return true;
+                  }
+
+                  if (button == 1) { // ПКМ — взаимодействие
+                      Hand hand = Hand.MAIN_HAND;
+                      if (hit instanceof EntityHitResult e) {
+                          ActionResult r = mc.interactionManager.interactEntityAtLocation(player, e.getEntity(), e, hand);
+                          if (!r.isAccepted()) {
+                              r = mc.interactionManager.interactEntity(player, e.getEntity(), hand);
+                          }
+                          if (r.isAccepted()) player.swingHand(hand);
+                      } else if (hit instanceof BlockHitResult b) {
+                          ActionResult r = mc.interactionManager.interactBlock(player, hand, b);
+                          if (r.isAccepted()) {
+                              player.swingHand(hand);
+                          } else {
+                              mc.interactionManager.interactItem(player, hand);
+                          }
+                      } else {
+                          mc.interactionManager.interactItem(player, hand);
+                      }
+                      return true;
+                  }
+
+                  return super.mouseClicked(mouseX, mouseY, button);
+              }
+
+              @Override
+              public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  // клавиши 1-9 выбирают слот
+                  if (mc.player != null && keyCode >= 49 && keyCode <= 57) {
+                      mc.player.getInventory().setSelectedSlot(keyCode - 49);
+                      return true;
+                  }
+                  return super.keyPressed(keyCode, scanCode, modifiers);
+              }
+
+              @Override
+              public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (mc.player != null && verticalAmount != 0) {
+                      int cur = mc.player.getInventory().getSelectedSlot();
+                      int next = Math.floorMod(cur - (int) Math.signum(verticalAmount), 9);
+                      mc.player.getInventory().setSelectedSlot(next);
+                      return true;
+                  }
+                  return super.mouseScrolled(mouseX, mouseY, horizontalAmount, verticalAmount);
+              }
+
+              @Override
+              public boolean mouseReleased(double mouseX, double mouseY, int button) {
+                  if (button == 0 && holdingLeft) {
+                      holdingLeft = false;
+                      MinecraftClient mc = MinecraftClient.getInstance();
+                      if (mc.interactionManager != null) mc.interactionManager.cancelBlockBreaking();
+                  }
+                  return super.mouseReleased(mouseX, mouseY, button);
+              }
+
+              @Override
+              public void tick() {
+                  // продолжаем ломать блок, пока зажата ЛКМ
+                  if (!holdingLeft) return;
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  ClientPlayerEntity player = mc.player;
+                  if (player == null || mc.interactionManager == null) return;
+
+                  double gx = mc.mouse.getX() * mc.getWindow().getScaledWidth() / mc.getWindow().getWidth();
+                  double gy = mc.mouse.getY() * mc.getWindow().getScaledHeight() / mc.getWindow().getHeight();
+                  HitResult hit = CursorPicker.pick(mc, gx, gy);
+                  if (hit instanceof BlockHitResult b) {
+                      if (mc.interactionManager.updateBlockBreakingProgress(b.getBlockPos(), b.getSide())) {
+                          player.swingHand(Hand.MAIN_HAND);
+                      }
+                  } else {
+                      mc.interactionManager.cancelBlockBreaking();
+                  }
+              }
+
+              @Override
+              public void removed() {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (holdingLeft && mc.interactionManager != null) {
+                      mc.interactionManager.cancelBlockBreaking();
+                  }
+                  holdingLeft = false;
+                  CamLockClient.release();
+              }
+          }
+          CAMLOCK_EOF
+          mkdir -p src/main/java/com/example/camlock
+          cat > src/main/java/com/example/camlock/CursorPicker.java <<'CAMLOCK_EOF'
+          package com.example.camlock;
+
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.client.render.Camera;
+          import net.minecraft.entity.projectile.ProjectileUtil;
+          import net.minecraft.util.hit.BlockHitResult;
+          import net.minecraft.util.hit.EntityHitResult;
+          import net.minecraft.util.hit.HitResult;
+          import net.minecraft.util.math.Box;
+          import net.minecraft.util.math.Vec3d;
+          import net.minecraft.world.RaycastContext;
+
+          /** Находит сущность или блок под курсором (луч из камеры через точку на экране). */
+          public class CursorPicker {
+
+              /** Ищет цель под курсором; если точно под курсором пусто, пробует соседние точки (до ~10 px). */
+              public static HitResult pick(MinecraftClient mc, double guiX, double guiY) {
+                  HitResult h = pickAt(mc, guiX, guiY);
+                  if (h != null) return h;
+                  double[] radii = {4.0, 8.0, 12.0};
+                  for (double r : radii) {
+                      for (int i = 0; i < 8; i++) {
+                          double a = i * Math.PI / 4.0;
+                          h = pickAt(mc, guiX + Math.cos(a) * r, guiY + Math.sin(a) * r);
+                          if (h != null) return h;
+                      }
+                  }
+                  return null;
+              }
+
+              private static HitResult pickAt(MinecraftClient mc, double guiX, double guiY) {
+                  ClientPlayerEntity player = mc.player;
+                  if (player == null || mc.world == null) return null;
+
+                  Camera camera = mc.gameRenderer.getCamera();
+                  Vec3d origin = camera.getPos();
+                  double yaw = Math.toRadians(camera.getYaw());
+                  double pitch = Math.toRadians(camera.getPitch());
+
+                  Vec3d forward = new Vec3d(
+                          -Math.sin(yaw) * Math.cos(pitch),
+                          -Math.sin(pitch),
+                          Math.cos(yaw) * Math.cos(pitch));
+                  Vec3d right = new Vec3d(-Math.cos(yaw), 0, -Math.sin(yaw));
+                  Vec3d up = right.crossProduct(forward).normalize();
+
+                  double sw = mc.getWindow().getScaledWidth();
+                  double sh = mc.getWindow().getScaledHeight();
+                  double ndcX = (guiX / sw) * 2.0 - 1.0;
+                  double ndcY = 1.0 - (guiY / sh) * 2.0;
+                  double tan = Math.tan(Math.toRadians((double) mc.options.getFov().getValue()) / 2.0);
+                  double aspect = (double) mc.getWindow().getFramebufferWidth()
+                          / (double) mc.getWindow().getFramebufferHeight();
+
+                  Vec3d dir = forward
+                          .add(right.multiply(ndcX * tan * aspect))
+                          .add(up.multiply(ndcY * tan))
+                          .normalize();
+
+                  double blockReach = player.getBlockInteractionRange();
+                  double entityReach = player.getEntityInteractionRange();
+                  double max = Math.max(blockReach, entityReach);
+                  Vec3d end = origin.add(dir.multiply(max));
+
+                  // блок
+                  BlockHitResult block = mc.world.raycast(new RaycastContext(
+                          origin, end, RaycastContext.ShapeType.OUTLINE,
+                          RaycastContext.FluidHandling.NONE, player));
+                  double blockDist = Double.MAX_VALUE;
+                  if (block.getType() == HitResult.Type.BLOCK) {
+                      blockDist = origin.distanceTo(block.getPos());
+                      if (blockDist > blockReach) {
+                          block = null;
+                          blockDist = Double.MAX_VALUE;
+                      }
+                  } else {
+                      block = null;
+                  }
+
+                  // сущность (в том числе Interaction-сущности датапаков)
+                  Box box = player.getBoundingBox().stretch(dir.multiply(max)).expand(1.0, 1.0, 1.0);
+                  EntityHitResult ent = ProjectileUtil.raycast(player, origin, end, box,
+                          e -> !e.isSpectator() && e.canHit(), max * max);
+                  double entDist = Double.MAX_VALUE;
+                  if (ent != null) {
+                      entDist = origin.distanceTo(ent.getPos());
+                      if (entDist > entityReach) {
+                          ent = null;
+                          entDist = Double.MAX_VALUE;
+                      }
+                  }
+
+                  if (ent != null && entDist <= blockDist) return ent;
+                  return block;
+              }
+          }
+          CAMLOCK_EOF
+          mkdir -p src/main/java/com/example/camlock
+          cat > src/main/java/com/example/camlock/CamLockClient.java <<'CAMLOCK_EOF'
+          package com.example.camlock;
+
+          import com.mojang.brigadier.arguments.DoubleArgumentType;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.entity.LivingEntity;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.math.MathHelper;
+          import net.minecraft.util.math.Vec3d;
+
+          import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.argument;
+          import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.literal;
+
+          public class CamLockClient implements ClientModInitializer {
+              /** true — мышь не вращает камеру */
+              public static boolean locked = false;
+
+              private static Integer targetEntityId = null;
+              private static Vec3d targetPos = null;
+              private static boolean pendingScreen = false;
+
+              @Override
+              public void onInitializeClient() {
+                  ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+                      dispatcher.register(literal("camlock")
+                          // /camlock — просто зафиксировать камеру + курсор
+                          .executes(ctx -> {
+                              lock(null, null);
+                              ctx.getSource().sendFeedback(Text.literal("Камера зафиксирована"));
+                              return 1;
+                          })
+                          // /camlock mob — ближайший моб
+                          .then(literal("mob").executes(ctx -> {
+                              MinecraftClient mc = MinecraftClient.getInstance();
+                              LivingEntity mob = nearestMob(mc);
+                              if (mob == null) {
+                                  ctx.getSource().sendError(Text.literal("Рядом нет мобов (радиус 64)"));
+                                  return 0;
+                              }
+                              lock(mob.getId(), null);
+                              ctx.getSource().sendFeedback(Text.literal("Камера на: ").append(mob.getName()));
+                              return 1;
+                          }))
+                          // /camlock look — моб, на которого смотришь
+                          .then(literal("look").executes(ctx -> {
+                              MinecraftClient mc = MinecraftClient.getInstance();
+                              Entity e = mc.targetedEntity;
+                              if (e == null) {
+                                  ctx.getSource().sendError(Text.literal("Ты ни на кого не смотришь"));
+                                  return 0;
+                              }
+                              lock(e.getId(), null);
+                              ctx.getSource().sendFeedback(Text.literal("Камера на: ").append(e.getName()));
+                              return 1;
+                          }))
+                          // /camlock pos <x> <y> <z>
+                          .then(literal("pos").then(argument("x", DoubleArgumentType.doubleArg())
+                              .then(argument("y", DoubleArgumentType.doubleArg())
+                              .then(argument("z", DoubleArgumentType.doubleArg()).executes(ctx -> {
+                                  double x = DoubleArgumentType.getDouble(ctx, "x");
+                                  double y = DoubleArgumentType.getDouble(ctx, "y");
+                                  double z = DoubleArgumentType.getDouble(ctx, "z");
+                                  lock(null, new Vec3d(x, y, z));
+                                  ctx.getSource().sendFeedback(Text.literal(
+                                      String.format("Камера на координаты %.1f %.1f %.1f", x, y, z)));
+                                  return 1;
+                              })))))
+                          // /camlock off
+                          .then(literal("off").executes(ctx -> {
+                              off(MinecraftClient.getInstance());
+                              ctx.getSource().sendFeedback(Text.literal("Камера отпущена"));
+                              return 1;
+                          }))
+                      ));
+
+                  ClientTickEvents.END_CLIENT_TICK.register(CamLockClient::tick);
+              }
+
+              private static void lock(Integer entityId, Vec3d pos) {
+                  locked = true;
+                  targetEntityId = entityId;
+                  targetPos = pos;
+                  pendingScreen = true; // экран откроется на следующем тике, когда чат закроется
+              }
+
+              /** Сброс состояния (вызывается и при закрытии экрана) */
+              public static void release() {
+                  locked = false;
+                  targetEntityId = null;
+                  targetPos = null;
+                  pendingScreen = false;
+              }
+
+              private static void off(MinecraftClient mc) {
+                  release();
+                  if (mc.currentScreen instanceof CamLockScreen) {
+                      mc.setScreen(null);
+                  }
+              }
+
+              private static LivingEntity nearestMob(MinecraftClient mc) {
+                  if (mc.world == null || mc.player == null) return null;
+                  LivingEntity best = null;
+                  double bestDist = 64 * 64;
+                  for (Entity e : mc.world.getEntities()) {
+                      if (e instanceof LivingEntity le && e != mc.player && le.isAlive()) {
+                          double d = le.squaredDistanceTo(mc.player);
+                          if (d < bestDist) {
+                              bestDist = d;
+                              best = le;
+                          }
+                      }
+                  }
+                  return best;
+              }
+
+              private static void tick(MinecraftClient mc) {
+                  ClientPlayerEntity player = mc.player;
+                  if (player == null || mc.world == null) {
+                      release();
+                      return;
+                  }
+
+                  if (pendingScreen && mc.currentScreen == null) {
+                      pendingScreen = false;
+                      mc.setScreen(new CamLockScreen());
+                  }
+
+                  if (!locked) return;
+
+                  Vec3d target = null;
+                  if (targetEntityId != null) {
+                      Entity e = mc.world.getEntityById(targetEntityId);
+                      if (e == null || !e.isAlive()) {
+                          off(mc);
+                          player.sendMessage(Text.literal("Цель пропала — камера отпущена"), true);
+                          return;
+                      }
+                      target = e.getBoundingBox().getCenter();
+                  } else if (targetPos != null) {
+                      target = targetPos;
+                  }
+                  if (target == null) return;
+
+                  Vec3d eye = player.getEyePos();
+                  double dx = target.x - eye.x;
+                  double dy = target.y - eye.y;
+                  double dz = target.z - eye.z;
+                  double h = Math.sqrt(dx * dx + dz * dz);
+
+                  float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+                  float pitch = (float) -Math.toDegrees(Math.atan2(dy, h));
+
+                  // плавное наведение
+                  float newYaw = player.getYaw() + MathHelper.wrapDegrees(yaw - player.getYaw()) * 0.5f;
+                  float newPitch = player.getPitch() + (pitch - player.getPitch()) * 0.5f;
+                  player.setYaw(newYaw);
+                  player.setPitch(MathHelper.clamp(newPitch, -90f, 90f));
+              }
+          }
+          CAMLOCK_EOF
+          mkdir -p src/main/resources/assets/camlock
+          base64 -d > src/main/resources/assets/camlock/icon.png <<'CAMLOCK_EOF'
+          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
+          AAAAAElFTkSuQmCC
+          CAMLOCK_EOF
+      - run: gradle build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: camlock-mod-5
+          path: build/libs/*.jar
