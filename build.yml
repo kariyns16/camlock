@@ -1,0 +1,333 @@
+name: build
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.14
+      - name: Create project files
+        run: |
+          cat > settings.gradle <<'CAMLOCK_EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'camlock'
+          CAMLOCK_EOF
+          cat > gradle.properties <<'CAMLOCK_EOF'
+          org.gradle.jvmargs=-Xmx2G
+          minecraft_version=1.21.8
+          yarn_mappings=1.21.8+build.1
+          loader_version=0.16.14
+          fabric_version=0.129.0+1.21.8
+          mod_version=1.0.0
+          maven_group=com.example
+          archives_base_name=camlock
+          CAMLOCK_EOF
+          cat > build.gradle <<'CAMLOCK_EOF'
+          plugins {
+              id 'fabric-loom' version '1.11-SNAPSHOT'
+              id 'maven-publish'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base { archivesName = project.archives_base_name }
+
+          repositories { }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") { expand "version": inputs.properties.version }
+          }
+
+          tasks.withType(JavaCompile).configureEach { options.release = 21 }
+
+          java {
+              withSourcesJar()
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          CAMLOCK_EOF
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json <<'CAMLOCK_EOF'
+          {
+            "schemaVersion": 1,
+            "id": "camlock",
+            "version": "${version}",
+            "name": "CamLock",
+            "description": "Команда /camlock фиксирует камеру, показывает курсор и умеет наводиться на мобов или координаты.",
+            "environment": "client",
+            "entrypoints": { "client": ["com.example.camlock.CamLockClient"] },
+            "mixins": ["camlock.mixins.json"],
+            "depends": {
+              "fabricloader": ">=0.16.14",
+              "minecraft": "~1.21.8",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          CAMLOCK_EOF
+          mkdir -p src/main/resources
+          cat > src/main/resources/camlock.mixins.json <<'CAMLOCK_EOF'
+          {
+            "required": true,
+            "package": "com.example.camlock.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": ["EntityMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          CAMLOCK_EOF
+          mkdir -p src/main/java/com/example/camlock/mixin
+          cat > src/main/java/com/example/camlock/mixin/EntityMixin.java <<'CAMLOCK_EOF'
+          package com.example.camlock.mixin;
+
+          import com.example.camlock.CamLockClient;
+          import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.entity.Entity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(Entity.class)
+          public class EntityMixin {
+              // Блокирует поворот камеры мышкой, пока камера зафиксирована
+              @Inject(method = "changeLookDirection", at = @At("HEAD"), cancellable = true)
+              private void camlock$blockLook(double dx, double dy, CallbackInfo ci) {
+                  if (CamLockClient.locked && (Object) this instanceof ClientPlayerEntity) {
+                      ci.cancel();
+                  }
+              }
+          }
+          CAMLOCK_EOF
+          mkdir -p src/main/java/com/example/camlock
+          cat > src/main/java/com/example/camlock/CamLockScreen.java <<'CAMLOCK_EOF'
+          package com.example.camlock;
+
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.text.Text;
+
+          /** Пустой экран без паузы: даёт курсор как в меню, мир остаётся виден. */
+          public class CamLockScreen extends Screen {
+              public CamLockScreen() {
+                  super(Text.literal("CamLock"));
+              }
+
+              @Override
+              public boolean shouldPause() {
+                  return false;
+              }
+
+              @Override
+              public void renderBackground(DrawContext context, int mouseX, int mouseY, float delta) {
+                  // без затемнения и размытия
+              }
+
+              @Override
+              public void render(DrawContext context, int mouseX, int mouseY, float delta) {
+                  super.render(context, mouseX, mouseY, delta);
+                  context.drawCenteredTextWithShadow(this.textRenderer,
+                          Text.literal("Камера зафиксирована — ESC чтобы отпустить"),
+                          this.width / 2, 8, 0xFFFFFFFF);
+              }
+
+              @Override
+              public void removed() {
+                  CamLockClient.release();
+              }
+          }
+          CAMLOCK_EOF
+          mkdir -p src/main/java/com/example/camlock
+          cat > src/main/java/com/example/camlock/CamLockClient.java <<'CAMLOCK_EOF'
+          package com.example.camlock;
+
+          import com.mojang.brigadier.arguments.DoubleArgumentType;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.entity.LivingEntity;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.math.MathHelper;
+          import net.minecraft.util.math.Vec3d;
+
+          import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.argument;
+          import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.literal;
+
+          public class CamLockClient implements ClientModInitializer {
+              /** true — мышь не вращает камеру */
+              public static boolean locked = false;
+
+              private static Integer targetEntityId = null;
+              private static Vec3d targetPos = null;
+              private static boolean pendingScreen = false;
+
+              @Override
+              public void onInitializeClient() {
+                  ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+                      dispatcher.register(literal("camlock")
+                          // /camlock — просто зафиксировать камеру + курсор
+                          .executes(ctx -> {
+                              lock(null, null);
+                              ctx.getSource().sendFeedback(Text.literal("Камера зафиксирована"));
+                              return 1;
+                          })
+                          // /camlock mob — ближайший моб
+                          .then(literal("mob").executes(ctx -> {
+                              MinecraftClient mc = MinecraftClient.getInstance();
+                              LivingEntity mob = nearestMob(mc);
+                              if (mob == null) {
+                                  ctx.getSource().sendError(Text.literal("Рядом нет мобов (радиус 64)"));
+                                  return 0;
+                              }
+                              lock(mob.getId(), null);
+                              ctx.getSource().sendFeedback(Text.literal("Камера на: ").append(mob.getName()));
+                              return 1;
+                          }))
+                          // /camlock look — моб, на которого смотришь
+                          .then(literal("look").executes(ctx -> {
+                              MinecraftClient mc = MinecraftClient.getInstance();
+                              Entity e = mc.targetedEntity;
+                              if (e == null) {
+                                  ctx.getSource().sendError(Text.literal("Ты ни на кого не смотришь"));
+                                  return 0;
+                              }
+                              lock(e.getId(), null);
+                              ctx.getSource().sendFeedback(Text.literal("Камера на: ").append(e.getName()));
+                              return 1;
+                          }))
+                          // /camlock pos <x> <y> <z>
+                          .then(literal("pos").then(argument("x", DoubleArgumentType.doubleArg())
+                              .then(argument("y", DoubleArgumentType.doubleArg())
+                              .then(argument("z", DoubleArgumentType.doubleArg()).executes(ctx -> {
+                                  double x = DoubleArgumentType.getDouble(ctx, "x");
+                                  double y = DoubleArgumentType.getDouble(ctx, "y");
+                                  double z = DoubleArgumentType.getDouble(ctx, "z");
+                                  lock(null, new Vec3d(x, y, z));
+                                  ctx.getSource().sendFeedback(Text.literal(
+                                      String.format("Камера на координаты %.1f %.1f %.1f", x, y, z)));
+                                  return 1;
+                              })))))
+                          // /camlock off
+                          .then(literal("off").executes(ctx -> {
+                              off(MinecraftClient.getInstance());
+                              ctx.getSource().sendFeedback(Text.literal("Камера отпущена"));
+                              return 1;
+                          }))
+                      ));
+
+                  ClientTickEvents.END_CLIENT_TICK.register(CamLockClient::tick);
+              }
+
+              private static void lock(Integer entityId, Vec3d pos) {
+                  locked = true;
+                  targetEntityId = entityId;
+                  targetPos = pos;
+                  pendingScreen = true; // экран откроется на следующем тике, когда чат закроется
+              }
+
+              /** Сброс состояния (вызывается и при закрытии экрана) */
+              public static void release() {
+                  locked = false;
+                  targetEntityId = null;
+                  targetPos = null;
+                  pendingScreen = false;
+              }
+
+              private static void off(MinecraftClient mc) {
+                  release();
+                  if (mc.currentScreen instanceof CamLockScreen) {
+                      mc.setScreen(null);
+                  }
+              }
+
+              private static LivingEntity nearestMob(MinecraftClient mc) {
+                  if (mc.world == null || mc.player == null) return null;
+                  LivingEntity best = null;
+                  double bestDist = 64 * 64;
+                  for (Entity e : mc.world.getEntities()) {
+                      if (e instanceof LivingEntity le && e != mc.player && le.isAlive()) {
+                          double d = le.squaredDistanceTo(mc.player);
+                          if (d < bestDist) {
+                              bestDist = d;
+                              best = le;
+                          }
+                      }
+                  }
+                  return best;
+              }
+
+              private static void tick(MinecraftClient mc) {
+                  ClientPlayerEntity player = mc.player;
+                  if (player == null || mc.world == null) {
+                      release();
+                      return;
+                  }
+
+                  if (pendingScreen && mc.currentScreen == null) {
+                      pendingScreen = false;
+                      mc.setScreen(new CamLockScreen());
+                  }
+
+                  if (!locked) return;
+
+                  Vec3d target = null;
+                  if (targetEntityId != null) {
+                      Entity e = mc.world.getEntityById(targetEntityId);
+                      if (e == null || !e.isAlive()) {
+                          off(mc);
+                          player.sendMessage(Text.literal("Цель пропала — камера отпущена"), true);
+                          return;
+                      }
+                      target = e.getBoundingBox().getCenter();
+                  } else if (targetPos != null) {
+                      target = targetPos;
+                  }
+                  if (target == null) return;
+
+                  Vec3d eye = player.getEyePos();
+                  double dx = target.x - eye.x;
+                  double dy = target.y - eye.y;
+                  double dz = target.z - eye.z;
+                  double h = Math.sqrt(dx * dx + dz * dz);
+
+                  float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+                  float pitch = (float) -Math.toDegrees(Math.atan2(dy, h));
+
+                  // плавное наведение
+                  float newYaw = player.getYaw() + MathHelper.wrapDegrees(yaw - player.getYaw()) * 0.5f;
+                  float newPitch = player.getPitch() + (pitch - player.getPitch()) * 0.5f;
+                  player.setYaw(newYaw);
+                  player.setPitch(MathHelper.clamp(newPitch, -90f, 90f));
+              }
+          }
+          CAMLOCK_EOF
+      - run: gradle build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: camlock-mod
+          path: build/libs/*.jar
